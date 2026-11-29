@@ -5,13 +5,18 @@ import 'dart:io';
 import '../models/track.dart';
 
 class Lyrics {
-  const Lyrics(this.text, this.source);
+  const Lyrics(this.text, this.source, [this.synced = '']);
 
   final String text;
   final String source;
+  final String synced;
 
   bool get found => text.trim().isNotEmpty;
+  String get lrc => synced.trim();
 }
+
+final _lrcTime = RegExp(r'\[\d{1,2}:\d{2}(?:[.:]\d{1,3})?\]');
+String _stripTimestamps(String s) => s.replaceAll(_lrcTime, '');
 
 String _norm(String s) => s
     .toLowerCase()
@@ -106,10 +111,10 @@ class LyricsService {
           !_titleOk(t.title, (row['trackName'] ?? '').toString())) {
         return null;
       }
-      final text = _strip(
-        (row['plainLyrics'] ?? row['syncedLyrics'] ?? '').toString(),
-      );
-      if (text.length >= 20) return Lyrics(text, 'LRCLIB');
+      final synced = (row['syncedLyrics'] ?? '').toString().trim();
+      final plain = (row['plainLyrics'] ?? '').toString().trim();
+      final text = _strip(_stripTimestamps(plain.isNotEmpty ? plain : synced));
+      if (text.length >= 20) return Lyrics(text, 'LRCLIB', synced);
     } catch (_) {}
     return null;
   }
