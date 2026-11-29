@@ -805,15 +805,24 @@ def write_lrc_sidecar(audio: Path, lyrics: Lyrics | None) -> None:
     """HiBy players read same-name .lrc files next to the track."""
     lrc_path = audio.with_suffix(".lrc")
     lrc = lyrics.lrc if lyrics else ""
+    # Never overwrite or delete a sidecar the user supplied themselves.
+    try:
+        existing = (
+            lrc_path.read_text(encoding="utf-8", errors="ignore")
+            if lrc_path.is_file()
+            else ""
+        )
+    except OSError:
+        existing = ""
+    generated = M2D_LRC_MARKER in existing
     if not lrc:
-        # Only remove sidecars we generated; never touch a user's own .lrc.
-        try:
-            if lrc_path.is_file() and M2D_LRC_MARKER in lrc_path.read_text(
-                encoding="utf-8", errors="ignore"
-            ):
+        if generated:
+            try:
                 lrc_path.unlink()
-        except OSError:
-            pass
+            except OSError:
+                pass
+        return
+    if existing and not generated:
         return
     try:
         lrc_path.write_text(f"{M2D_LRC_MARKER}\n{lrc}\n", encoding="utf-8")

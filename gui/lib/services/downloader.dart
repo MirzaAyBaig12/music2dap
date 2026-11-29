@@ -104,16 +104,24 @@ class Downloader {
     final base = dot >= 0 ? audioPath.substring(0, dot) : audioPath;
     final lrcPath = File('$base.lrc');
     final lrc = lyrics?.lrc ?? '';
+    var existing = '';
+    var generated = false;
+    try {
+      if (lrcPath.existsSync()) {
+        existing = lrcPath.readAsStringSync();
+        generated = existing.contains(m2dLrcMarker);
+      }
+    } catch (_) {}
     if (lrc.isEmpty) {
       // Remove only sidecars we generated; leave the user's own .lrc alone.
-      try {
-        if (lrcPath.existsSync() &&
-            lrcPath.readAsStringSync().contains(m2dLrcMarker)) {
+      if (generated) {
+        try {
           await lrcPath.delete();
-        }
-      } catch (_) {}
+        } catch (_) {}
+      }
       return;
     }
+    if (existing.isNotEmpty && !generated) return;
     await lrcPath.writeAsString('$m2dLrcMarker\n$lrc\n');
   }
 
