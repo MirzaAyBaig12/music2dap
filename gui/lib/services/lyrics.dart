@@ -119,6 +119,123 @@ class LyricsService {
     return null;
   }
 
+  static const _ytmContext = <String, dynamic>{
+    'client': <String, dynamic>{
+      'clientName': 'ANDROID_MUSIC',
+      'clientVersion': '7.21.50',
+      'hl': 'en',
+      'gl': 'US',
+    },
+  };
+
+  dynamic _nav(dynamic value, List<String> path) {
+    for (final key in path) {
+      if (value is! Map) return null;
+      value = value[key];
+    }
+    return value;
+  }
+
+  Future<Map<String, dynamic>?> _postYtm(
+    String endpoint,
+    Map<String, dynamic> body,
+  ) async {
+    final client = HttpClient();
+    try {
+      final req = await client.postUrl(
+        Uri.https('music.youtube.com', '/youtubei/v1/$endpoint', {'alt': 'json'}),
+      );
+      req.headers
+        ..add(
+          'User-Agent',
+          'com.google.android.apps.youtube.music/7.21.50 (Linux; U; Android 14) gzip',
+        )
+        ..add('Content-Type', 'application/json')
+        ..add('Origin', 'https://music.youtube.com')
+        ..add('Cookie', 'SOCS=CAI');
+      final payload = utf8.encode(jsonEncode({'context': _ytmContext, ...body}));
+      req.headers.add('Content-Length', payload.length.toString());
+      req.add(payload);
+      final res = await req.close();
+      if (res.statusCode != 200) {
+        await res.drain<void>();
+        return null;
+      }
+      final decoded = jsonDecode(await utf8.decoder.bind(res).join());
+      return decoded is Map<String, dynamic> ? decoded : null;
+    } catch (_) {
+      return null;
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  Future<String?> _ytmBrowseId(String videoId) async {
+    final data = await _postYtm('next', {'videoId': videoId});
+    final tabs = _nav(data, [
+      'contents',
+      'singleColumnMusicWatchNextResultsRenderer',
+      'tabbedRenderer',
+      'watchNextTabbedResultsRenderer',
+      'tabs',
+    ]);
+    if (tabs is! List) return null;
+    for (final tab in tabs) {
+      final endpoint = _nav(tab, ['tabRenderer', 'endpoint', 'browseEndpoint']);
+      if (endpoint is Map) {
+        final id = endpoint['browseId']?.toString() ?? '';
+        if (id.startsWith('MPLYt')) return id;
+      }
+    }
+    return null;
+  }
+
+  Future<Lyrics?> _ytMusic(TrackInfo t, String? videoId) async {
+    if (videoId == null || videoId.isEmpty) return null;
+    final browseId = await _ytmBrowseId(videoId);
+    if (browseId == null) return null;
+    final data = await _postYtm('browse', {'browseId': browseId});
+    final lyricsData = _nav(data, [
+      'contents',
+      'elementRenderer',
+      'newElement',
+      'type',
+      'componentType',
+      'model',
+      'timedLyricsModel',
+      'lyricsData',
+    ]);
+    if (lyricsData is! Map) return null;
+    final rows = lyricsData['timedLyricsData'];
+    if (rows is! List) return null;
+
+    final events = <Map<String, dynamic>>[];
+    final plain = <String>[];
+    for (final row in rows) {
+      if (row is! Map) continue;
+      final line = _strip((row['lyricLine'] ?? '').toString());
+      if (line.isEmpty) continue;
+      final cue = row['cueRange'];
+      final ms = cue is Map
+          ? int.tryParse((cue['startTimeMilliseconds'] ?? '0').toString()) ?? 0
+          : 0;
+      events.add({'ms': ms < 0 ? 0 : ms, 'text': line});
+      plain.add(line);
+    }
+    final text = _strip(plain.join('\n'));
+    if (text.length < 20) return null;
+
+    events.sort((a, b) => (a['ms'] as int).compareTo(b['ms'] as int));
+    final lrc = events.map((e) {
+      final ms = e['ms'] as int;
+      final minutes = (ms ~/ 60000).toString().padLeft(2, '0');
+      final seconds = ((ms ~/ 1000) % 60).toString().padLeft(2, '0');
+      final centis = ((ms % 1000) ~/ 10).toString().padLeft(2, '0');
+      return '[$minutes:$seconds.$centis]${e['text']}';
+    }).join('\n');
+    return Lyrics(text, 'YT Music', lrc);
+  }
+
   Future<Lyrics?> _genius(TrackInfo t) async {
     final query = '${t.artists.isEmpty ? '' : '${t.artists.first} '}${t.title}';
     final body = await _get(
@@ -160,11 +277,12 @@ class LyricsService {
   }
 
   /// The same fixed order as the CLI: LRCLIB, Genius, YT Music.
-  /// YT Music lyrics are fetched by the CLI when available; the GUI reports
-  /// plainly when none of the sources had anything.
-  Future<Lyrics?> fetch(TrackInfo t) async {
+  /// YT Music needs the video ID chosen by yt-dlp to fetch timed lyrics.
+  Future<Lyrics?> fetch(TrackInfo t, {String? videoId}) async {
     final first = await _lrclib(t);
     if (first != null) return first;
-    return _genius(t);
+    final second = await _genius(t);
+    if (second != null) return second;
+    return _ytMusic(t, videoId);
   }
 }

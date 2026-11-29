@@ -503,6 +503,10 @@ JUNK_WORDS = (
     "reverb", "nightcore", "8d", "tribute", "lullaby", "piano version",
 )
 MIN_SCORE = 4.5
+# Lyrics can live on a video whose duration differs from the Spotify track,
+# so allow a slightly looser artist/title score than audio matching does.
+LYRICS_MIN_SCORE = 3.5
+LYRICS_TITLE_MIN = 2.0
 
 
 def score_hit(t: Track, hit: dict) -> float:
@@ -759,6 +763,44 @@ def lrc_events(lrc: str) -> list[tuple[str, int]]:
     return out
 
 
+def ms_to_lrc(milliseconds: int) -> str:
+    """Format a millisecond offset as an LRC timestamp."""
+    total = max(0, int(milliseconds))
+    minutes, seconds = divmod(total // 1000, 60)
+    return f"[{minutes:02d}:{seconds:02d}.{(total % 1000) // 10:02d}]"
+
+
+def timed_line_text(item) -> str:
+    """Read one YT Music timed-lyrics line (dict or LyricLine object)."""
+    if isinstance(item, dict):
+        return str(item.get("lyricLine") or item.get("text") or "")
+    return str(getattr(item, "text", "") or "")
+
+
+def timed_lyrics_to_lrc(lines) -> tuple[str, str]:
+    """Convert YT Music timed lines into (LRC, plain text)."""
+    events: list[tuple[int, str]] = []
+    plain: list[str] = []
+    for item in lines:
+        text = clean_lyrics(timed_line_text(item), "ytmusic").strip()
+        if not text:
+            continue
+        if isinstance(item, dict):
+            cue = item.get("cueRange") or {}
+            start = cue.get("startTimeMilliseconds", item.get("start_time", 0))
+        else:
+            start = getattr(item, "start_time", 0)
+        try:
+            millis = max(0, int(start))
+        except (TypeError, ValueError):
+            millis = 0
+        events.append((millis, text))
+        plain.append(text)
+    events.sort(key=lambda e: e[0])
+    lrc = "\n".join(f"{ms_to_lrc(ms)}{text}" for ms, text in events)
+    return lrc, "\n".join(plain)
+
+
 def write_lrc_sidecar(audio: Path, lyrics: Lyrics | None) -> None:
     """HiBy players read same-name .lrc files next to the track."""
     lrc_path = audio.with_suffix(".lrc")
@@ -969,23 +1011,53 @@ def genius_lyrics(t: Track) -> Lyrics | None:
 
 
 def ytm_lyrics(yt, t: Track) -> Lyrics | None:
-    """Last resort: only the single confident YT Music match for this track."""
+    """Last resort: try the best artist/title matches for timed lyrics."""
     try:
-        hit = find_match(yt, t)
-        if not hit:
-            return None
-        browse_id = (yt.get_watch_playlist(hit["videoId"]) or {}).get("lyrics")
-        if not browse_id:
-            return None
-        raw = (yt.get_lyrics(browse_id) or {}).get("lyrics") or ""
-        text = clean_lyrics(raw, "ytmusic")
-        return Lyrics(text, "YT Music") if len(text) >= 20 else None
+        seen: set[str] = set()
+        hits: list[tuple[float, dict]] = []
+        for flt in ("songs", "videos"):
+            for hit in yt.search(f"{t.artists[0]} {t.title}", filter=flt, limit=10):
+                vid = hit.get("videoId")
+                if not vid or vid in seen:
+                    continue
+                # A high total score can come from duration alone; require the
+                # title to actually agree before trusting these lyrics.
+                if similar(t.title, hit.get("title", "")) < LYRICS_TITLE_MIN:
+                    continue
+                score = score_hit(t, hit)
+                if score >= LYRICS_MIN_SCORE:
+                    seen.add(vid)
+                    hits.append((score, hit))
+            if hits:
+                break
+        hits.sort(key=lambda pair: pair[0], reverse=True)
+
+        for _, hit in hits[:5]:
+            try:
+                browse_id = (yt.get_watch_playlist(hit["videoId"]) or {}).get("lyrics")
+                if not browse_id:
+                    continue
+                data = yt.get_lyrics(browse_id, timestamps=True) or {}
+                lines = data.get("lyrics")
+                synced = ""
+                if isinstance(lines, (list, tuple)):
+                    raw = "\n".join(filter(None, (timed_line_text(x) for x in lines)))
+                    if data.get("hasTimestamps"):
+                        synced, _ = timed_lyrics_to_lrc(lines)
+                else:
+                    raw = str(lines or "")
+                text = clean_lyrics(raw, "ytmusic")
+                if len(text) >= 20:
+                    return Lyrics(text, "YT Music", synced)
+            except Exception:
+                continue
     except Exception:
-        return None
+        pass
+    return None
 
 
 def fetch_lyrics(yt, t: Track, duration: int = 0) -> Lyrics | None:
-    """First source with real lyrics wins; LRCLIB gives synced LRC when possible."""
+    """First source with real lyrics wins; LRCLIB/YT Music give timed LRC."""
     for fn in (lrclib_lyrics, genius_lyrics):
         try:
             got = fn(t, duration) if fn is lrclib_lyrics else fn(t)

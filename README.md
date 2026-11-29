@@ -6,10 +6,12 @@ is extracted audio-only by yt-dlp at maximum compression (no video file is
 produced); MP3 and OPUS are downloaded then transcoded by ffmpeg. Lyrics come
 from LRCLIB, then Genius, then YouTube Music.
 
-When LRCLIB returns timed LRC, it is embedded as the main `LYRICS`/`USLT` value,
-as `SYNCEDLYRICS`/`SYLT`, and written as a same-name `.lrc` sidecar next to the
-track (the format HiBy players read). Sources with no timings still embed plain
-lyrics, which the player shows without scrolling.
+When LRCLIB or YT Music returns timed lyrics, they are converted to LRC and
+embedded as the main `LYRICS`/`USLT` value, as `SYNCEDLYRICS`/`SYLT`, and written
+as a same-name `.lrc` sidecar next to the track (the format HiBy players read).
+Genius does not publish per-line timings, so it remains a plain-text fallback;
+sources with no timings still embed plain lyrics, which the player shows without
+scrolling.
 
 ```nix
 {

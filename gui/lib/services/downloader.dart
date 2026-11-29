@@ -129,6 +129,7 @@ class Downloader {
         '--no-warnings',
         '--retries', '5',
         '--fragment-retries', '5',
+        '--print', 'M2DID:%(id)s',
       ];
       if (isFlac) {
         // Audio-only FLAC at max compression; yt-dlp prints the final path.
@@ -143,6 +144,14 @@ class Downloader {
       }
       ytdlpArgs.add('ytmsearch1:${t.searchQuery}');
       final ytdlpOut = await _run(settings.ytdlp, ytdlpArgs);
+      String? videoId;
+      for (final line in ytdlpOut) {
+        final s = line.trim();
+        if (s.startsWith('M2DID:')) {
+          videoId = s.substring(6).trim();
+          break;
+        }
+      }
 
       late final File raw;
       if (isFlac) {
@@ -167,7 +176,10 @@ class Downloader {
       Lyrics? lyrics;
       String source = '';
       try {
-        lyrics = await (lyricsService ?? LyricsService()).fetch(t);
+        lyrics = await (lyricsService ?? LyricsService()).fetch(
+          t,
+          videoId: videoId,
+        );
         source = lyrics?.source ?? '';
       } catch (e) {
         _log('lyrics lookup failed: $e');
@@ -182,7 +194,10 @@ class Downloader {
       final out = '${dir.path}${Platform.pathSeparator}${targetName(t, fmt)}';
 
       final meta = t.metadata;
-      meta['lyrics'] = (lyrics?.lrc.isNotEmpty ?? false) ? lyrics!.lrc : (lyrics?.text ?? '');
+      final lrc = lyrics?.lrc ?? '';
+      meta['lyrics'] = lrc.isNotEmpty ? lrc : (lyrics?.text ?? '');
+      meta['UNSYNCEDLYRICS'] = lyrics?.text ?? '';
+      if (lrc.isNotEmpty) meta['SYNCEDLYRICS'] = lrc;
 
       List<String> ffmpegArgs({required bool withCover}) {
         final a = ['-y', '-i', raw.path];
