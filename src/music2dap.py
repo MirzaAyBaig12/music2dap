@@ -172,6 +172,15 @@ def norm(s: str) -> str:
     return out or re.sub(r"[\W_]+", " ", base).strip()
 
 
+def norm_soft(s: str) -> str:
+    """Like norm(), but keeps text around dashes/pipes for YT title matching."""
+    base = unicodedata.normalize("NFKC", s or "").casefold()
+    base = base.replace("صلى الله عليه وسلم", " ").replace("\u0640", "")
+    stripped = _BRACKETS.sub(" ", base)
+    out = re.sub(r"[\W_]+", " ", stripped).strip()
+    return out or re.sub(r"[\W_]+", " ", base).strip()
+
+
 # --------------------------------------------------------------------------- #
 # the device
 # --------------------------------------------------------------------------- #
@@ -417,10 +426,48 @@ def spotify_album(aid: str) -> Album:
     return a
 
 
+VERSION_LANGS = {
+    "arabic", "english", "turkish", "urdu", "hindi", "malay", "indonesian",
+    "persian", "farsi", "pashto", "bengali", "bangla", "french", "spanish",
+    "german", "russian", "kurdish", "albanian", "bosnian", "italian",
+    "romanian", "azerbaijani", "uzbek", "swahili",
+}
+LANG_RE = re.compile(
+    r"\b(" + "|".join(sorted(VERSION_LANGS, key=len, reverse=True)) + r")\b",
+    re.I,
+)
+TITLE_NOISE_RE = re.compile(
+    r"\s*[\(\[]\s*[^)\]]*\b(?:version|bonus\s*track|remaster(?:ed)?|reissue|"
+    r"deluxe(?:\s+edition)?|radio\s*edit|album\s*edit|explicit|clean\s+edit)\b[^)\]]*\s*[\)\]]",
+    re.I,
+)
+
+
+def clean_title(value: str) -> str:
+    """Drop edition noise like '(Arabic Version)' / '(Bonus Track)' from titles."""
+    s = str(value or "").strip()
+    for _ in range(4):
+        cleaned = TITLE_NOISE_RE.sub("", s).strip()
+        cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" -|")
+        if cleaned == s:
+            break
+        s = cleaned
+    return s or str(value or "").strip()
+
+
+def title_langs(*values: str) -> set[str]:
+    langs: set[str] = set()
+    for value in values:
+        if value:
+            langs.update(m.casefold() for m in LANG_RE.findall(value))
+    return langs
+
+
 @dataclass
 class Track:
     id: str
     title: str = ""
+    raw_title: str = ""  # original Spotify/title text before noise stripping
     artists: list = field(default_factory=list)
     album: str = ""
     album_artist: str = ""
@@ -439,7 +486,7 @@ def spotify_track(sid: str) -> Track:
     first: dict[str, str] = {}
     for k, v in meta_tags(get(f"https://open.spotify.com/track/{sid}").text):
         first.setdefault(k, v)
-    t.title = first.get("og:title", "")
+    raw_title = first.get("og:title", "")
     t.cover_url = first.get("og:image", "")
     t.date = first.get("music:release_date", "")
     if first.get("music:duration", "").isdigit():
@@ -452,7 +499,9 @@ def spotify_track(sid: str) -> Track:
     try:
         ent = embed_entity("track", sid)
         t.artists = [a["name"] for a in ent.get("artists") or [] if a.get("name")]
-        t.title = t.title or ent.get("title") or ent.get("name") or ""
+        raw_title = raw_title or ent.get("title") or ent.get("name") or ""
+        t.raw_title = raw_title
+        t.title = clean_title(raw_title)
         if not t.duration_ms:
             t.duration_ms = int(ent.get("duration") or 0)
         if not t.date:
@@ -461,6 +510,10 @@ def spotify_track(sid: str) -> Track:
         pass
     if not t.artists and first.get("music:musician_description"):
         t.artists = [first["music:musician_description"]]
+    if not t.raw_title:
+        t.raw_title = t.title
+    if not t.title:
+        t.title = clean_title(t.raw_title)
     if not t.title or not t.artists:
         raise SpotifyError("couldn't read title/artist from Spotify (removed or region-locked?)")
 
@@ -509,22 +562,40 @@ LYRICS_MIN_SCORE = 3.5
 LYRICS_TITLE_MIN = 2.0
 
 
+def wanted_title_langs(t: Track) -> set[str]:
+    return title_langs(
+        getattr(t, "raw_title", "") or t.title,
+        t.album,
+        t.album_artist,
+    )
+
+
 def score_hit(t: Track, hit: dict) -> float:
     cand_title = hit.get("title", "")
-    score = SequenceMatcher(None, norm(t.title), norm(cand_title)).ratio() * 4
+    cand_album = (hit.get("album") or {}).get("name") or ""
+    wanted = wanted_title_langs(t)
+    cand_langs = title_langs(cand_title, cand_album)
+
+    # Compare the cleaned title to the candidate, but keep the raw title for
+    # version/language hints like "Ummati (Arabic Version)".
+    clean_score = SequenceMatcher(None, norm(t.title), norm(cand_title)).ratio() * 4
+    raw_score = SequenceMatcher(
+        None, norm(getattr(t, "raw_title", "") or t.title), norm(cand_title)
+    ).ratio() * 4
+    soft_score = SequenceMatcher(None, norm_soft(t.title), norm_soft(cand_title)).ratio() * 4
+    score = max(clean_score, raw_score, soft_score)
 
     names = [norm(a.get("name", "")) for a in hit.get("artists") or []]
     blob = " ".join(names) + " " + norm(cand_title)
-    wanted = [norm(a) for a in t.artists]
-    score += 2.5 if any(w and (w in names or w in blob) for w in wanted) else -2
+    wanted_artists = [norm(a) for a in t.artists]
+    score += 2.5 if any(w and (w in names or w in blob) for w in wanted_artists) else -2
 
     dur = hit.get("duration_seconds")
     if dur and t.duration_ms:
         d = abs(dur - t.duration_ms / 1000)
         score += 3 if d <= 2 else 2 if d <= 5 else 0.5 if d <= 10 else -1.5 if d <= 30 else -3
 
-    album = (hit.get("album") or {}).get("name")
-    if album and t.album and norm(album) == norm(t.album):
+    if cand_album and t.album and norm(cand_album) == norm(t.album):
         score += 1
     if hit.get("resultType") == "song":
         score += 0.5
@@ -534,22 +605,53 @@ def score_hit(t: Track, hit: dict) -> float:
         pat = rf"\b{re.escape(w)}\b"
         if re.search(pat, b) and not re.search(pat, a):
             score -= 3
+
+    # If Spotify asked for a specific language/version, reject the wrong one.
+    if wanted:
+        title_sim = max(
+            SequenceMatcher(None, norm(t.title), norm(cand_title)).ratio(),
+            SequenceMatcher(
+                None, norm(getattr(t, "raw_title", "") or t.title), norm(cand_title)
+            ).ratio(),
+        )
+        if cand_langs == wanted:
+            score += 4 if title_sim >= 0.45 else -6
+        elif cand_langs & wanted:
+            score += 2 if title_sim >= 0.45 else -6
+        elif cand_langs:
+            score -= 8
+        else:
+            # No language marker in candidate: only acceptable when the title is
+            # a very close match to what Spotify asked for.
+            if title_sim < 0.72:
+                score -= 6
+    elif cand_langs:
+        # Neutral requests should prefer the plain/original title over a
+        # language-marked alternate, unless the marked title is explicit.
+        score -= 1.5
+
     return score
 
 
 def find_match(yt, t: Track):
-    query = f"{t.artists[0]} {t.title}"
+    wanted = wanted_title_langs(t)
+    queries = [f"{t.artists[0]} {t.title}"]
+    if wanted and getattr(t, "raw_title", "") and norm(t.raw_title) != norm(t.title):
+        queries.append(f"{t.artists[0]} {t.raw_title}")
     best, best_score = None, -99.0
-    for flt in ("songs", "videos"):
-        try:
-            results = yt.search(query, filter=flt, limit=10)
-        except Exception as e:  # ytmusicapi raises a zoo of exceptions
-            raise PipelineError(f"YT Music search failed: {e}") from e
-        for hit in results:
-            if hit.get("videoId"):
-                s = score_hit(t, hit)
-                if s > best_score:
-                    best, best_score = hit, s
+    for query in dict.fromkeys(queries):
+        for flt in ("songs", "videos"):
+            try:
+                results = yt.search(query, filter=flt, limit=10)
+            except Exception as e:  # ytmusicapi raises a zoo of exceptions
+                raise PipelineError(f"YT Music search failed: {e}") from e
+            for hit in results:
+                if hit.get("videoId"):
+                    s = score_hit(t, hit)
+                    if s > best_score:
+                        best, best_score = hit, s
+            if best and best_score >= MIN_SCORE:
+                break
         if best and best_score >= MIN_SCORE:
             break
     return best if best and best_score >= MIN_SCORE else None

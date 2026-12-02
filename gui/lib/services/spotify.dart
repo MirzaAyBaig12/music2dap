@@ -88,9 +88,11 @@ class SpotifyService {
   Future<TrackInfo> track(String id) async {
     final page = await _get('https://open.spotify.com/track/$id');
     final meta = _meta(page);
+    final rawTitle = meta['og:title'] ?? '';
     final t = TrackInfo(
       id: id,
-      title: meta['og:title'] ?? '',
+      title: cleanTrackTitle(rawTitle),
+      rawTitle: rawTitle,
       coverUrl: meta['og:image'] ?? '',
       date: meta['music:release_date'] ?? '',
     );
@@ -110,7 +112,11 @@ class SpotifyService {
           .map((a) => (a as Map)['name']?.toString() ?? '')
           .where((s) => s.isNotEmpty)
           .toList();
-      if (t.title.isEmpty) t.title = ent['title']?.toString() ?? ent['name']?.toString() ?? '';
+      if (t.title.isEmpty) {
+        final raw = ent['title']?.toString() ?? ent['name']?.toString() ?? '';
+        t.rawTitle = raw;
+        t.title = cleanTrackTitle(raw);
+      }
       if (t.durationSeconds == 0) t.durationSeconds = int.tryParse('${ent['duration'] ?? 0}') ?? 0;
     }
     if (t.artists.isEmpty && meta.containsKey('music:musician_description')) {

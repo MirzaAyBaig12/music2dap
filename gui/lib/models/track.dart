@@ -1,7 +1,28 @@
+final _titleNoise = RegExp(
+  r'\s*[\(\[]\s*[^)\]]*\b(?:version|bonus\s*track|remaster(?:ed)?|reissue|'
+  r'deluxe(?:\s+edition)?|radio\s*edit|album\s*edit|explicit|clean\s+edit)\b[^)\]]*\s*[\)\]]',
+  caseSensitive: false,
+);
+
+String cleanTrackTitle(String value) {
+  var s = value.trim();
+  for (var i = 0; i < 4; i++) {
+    final cleaned = s
+        .replaceAll(_titleNoise, '')
+        .replaceAll(RegExp(r'\s{2,}'), ' ')
+        .trim();
+    final trimmed = cleaned.replaceAll(RegExp(r'^[\s\-|]+|[\s\-|]+$'), '');
+    if (trimmed == s) break;
+    s = trimmed;
+  }
+  return s.isEmpty ? value.trim() : s;
+}
+
 class TrackInfo {
   TrackInfo({
     required this.id,
     this.title = '',
+    String? rawTitle,
     this.artists = const [],
     this.album = '',
     this.albumArtist = '',
@@ -12,10 +33,11 @@ class TrackInfo {
     this.discNo = 0,
     this.discTotal = 0,
     this.durationSeconds = 0,
-  });
+  }) : rawTitle = rawTitle ?? title;
 
   final String id;
   String title;
+  String rawTitle;
   List<String> artists;
   String album;
   String albumArtist;
@@ -29,7 +51,19 @@ class TrackInfo {
 
   String get display => '${artists.join(', ')} — $title';
 
-  String get searchQuery => '${artists.isEmpty ? '' : '${artists.first} '}$title audio';
+  String get searchQuery {
+    final base = '${artists.isEmpty ? '' : '${artists.first} '}$title';
+    final langs = rawTitle.toLowerCase();
+    for (final l in const [
+      'arabic', 'english', 'turkish', 'urdu', 'hindi', 'malay', 'indonesian',
+      'persian', 'farsi', 'pashto', 'bengali', 'bangla', 'french', 'spanish',
+    ]) {
+      if (langs.contains(l) && !base.toLowerCase().contains(l)) {
+        return '$base $l audio';
+      }
+    }
+    return '$base audio';
+  }
 
   Map<String, String> get metadata => {
         'title': title,
