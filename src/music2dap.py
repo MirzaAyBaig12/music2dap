@@ -172,13 +172,49 @@ def norm(s: str) -> str:
     return out or re.sub(r"[\W_]+", " ", base).strip()
 
 
-def norm_soft(s: str) -> str:
-    """Like norm(), but keeps text around dashes/pipes for YT title matching."""
+_TITLE_SEP = re.compile(r"\s*[|/•·]\s*|\s+-\s+|\s*[\(\)\[\]]\s*")
+
+
+def norm_compact(s: str) -> str:
+    """Like norm(), but drops separators entirely: "Bil'thikr" == "BilThikr"."""
     base = unicodedata.normalize("NFKC", s or "").casefold()
     base = base.replace("صلى الله عليه وسلم", " ").replace("\u0640", "")
-    stripped = _BRACKETS.sub(" ", base)
-    out = re.sub(r"[\W_]+", " ", stripped).strip()
-    return out or re.sub(r"[\W_]+", " ", base).strip()
+    return re.sub(r"[\W_]+", "", _BRACKETS.sub(" ", base))
+
+
+def title_similarity(a: str, b: str) -> float:
+    """Best similarity of a title against a YT title.
+
+    YT titles are usually "Artist - Song | extras", and norm() drops everything
+    after " - ", so compare the whole string *and* each separator-delimited
+    segment. A candidate only counts when its words actually overlap the wanted
+    title; the raw SequenceMatcher ratio on short strings is far too generous.
+    """
+    na, ca = norm(a), norm_compact(a)
+    if not na:
+        return 0.0
+    want = na.split()
+    best = 0.0
+    for piece in [b, *_TITLE_SEP.split(b or "")]:
+        npiece = norm(piece or "")
+        if not npiece:
+            continue
+        if ca and norm_compact(piece) == ca:
+            return 1.0
+        have = npiece.split()
+        matched = sum(
+            1
+            for w in want
+            if any(w == h or (len(w) >= 4 and (w in h or h in w)) for h in have)
+        )
+        if matched:
+            cover = matched / len(want)
+            best = max(best, cover * SequenceMatcher(None, na, npiece).ratio())
+    if ca:
+        for token in re.findall(r"\w+", b or ""):
+            if norm_compact(token) == ca:
+                return 1.0
+    return best
 
 
 # --------------------------------------------------------------------------- #
@@ -554,8 +590,12 @@ def expand(kind: str, sid: str) -> tuple[str, list[str]]:
 JUNK_WORDS = (
     "karaoke", "instrumental", "cover", "remix", "live", "sped up", "slowed",
     "reverb", "nightcore", "8d", "tribute", "lullaby", "piano version",
+    "vocals only", "vocal only", "acapella", "a cappella",
 )
 MIN_SCORE = 4.5
+# Reject candidates whose title barely overlaps the wanted one; artist/duration
+# points alone can otherwise add up past MIN_SCORE for a different song.
+TITLE_MIN_SIM = 0.4
 # Lyrics can live on a video whose duration differs from the Spotify track,
 # so allow a slightly looser artist/title score than audio matching does.
 LYRICS_MIN_SCORE = 3.5
@@ -563,11 +603,10 @@ LYRICS_TITLE_MIN = 2.0
 
 
 def wanted_title_langs(t: Track) -> set[str]:
-    return title_langs(
-        getattr(t, "raw_title", "") or t.title,
-        t.album,
-        t.album_artist,
-    )
+    # Only the track title hints at a specific version ("Ummati (Arabic)"). Album
+    # labels like "One (Arabic Version)" never show up in YT titles, so deriving
+    # the wanted language from the album makes every candidate look wrong.
+    return title_langs(getattr(t, "raw_title", "") or t.title)
 
 
 def score_hit(t: Track, hit: dict) -> float:
@@ -578,12 +617,14 @@ def score_hit(t: Track, hit: dict) -> float:
 
     # Compare the cleaned title to the candidate, but keep the raw title for
     # version/language hints like "Ummati (Arabic Version)".
-    clean_score = SequenceMatcher(None, norm(t.title), norm(cand_title)).ratio() * 4
-    raw_score = SequenceMatcher(
-        None, norm(getattr(t, "raw_title", "") or t.title), norm(cand_title)
-    ).ratio() * 4
-    soft_score = SequenceMatcher(None, norm_soft(t.title), norm_soft(cand_title)).ratio() * 4
-    score = max(clean_score, raw_score, soft_score)
+    raw_title = getattr(t, "raw_title", "") or t.title
+    title_sim = max(
+        title_similarity(t.title, cand_title),
+        title_similarity(raw_title, cand_title),
+    )
+    if title_sim < TITLE_MIN_SIM:
+        return -99.0
+    score = title_sim * 4
 
     names = [norm(a.get("name", "")) for a in hit.get("artists") or []]
     blob = " ".join(names) + " " + norm(cand_title)
@@ -593,7 +634,11 @@ def score_hit(t: Track, hit: dict) -> float:
     dur = hit.get("duration_seconds")
     if dur and t.duration_ms:
         d = abs(dur - t.duration_ms / 1000)
-        score += 3 if d <= 2 else 2 if d <= 5 else 0.5 if d <= 10 else -1.5 if d <= 30 else -3
+        if hit.get("resultType") == "video":
+            # Official videos add intros/outros; Spotify lengths are shorter.
+            score += 3 if d <= 5 else 2 if d <= 15 else 1 if d <= 45 else 0 if d <= 90 else -2
+        else:
+            score += 3 if d <= 2 else 2 if d <= 5 else 0.5 if d <= 10 else -1.5 if d <= 30 else -3
 
     if cand_album and t.album and norm(cand_album) == norm(t.album):
         score += 1
@@ -606,14 +651,8 @@ def score_hit(t: Track, hit: dict) -> float:
         if re.search(pat, b) and not re.search(pat, a):
             score -= 3
 
-    # If Spotify asked for a specific language/version, reject the wrong one.
+    # If the track title asked for a specific language/version, reject the wrong one.
     if wanted:
-        title_sim = max(
-            SequenceMatcher(None, norm(t.title), norm(cand_title)).ratio(),
-            SequenceMatcher(
-                None, norm(getattr(t, "raw_title", "") or t.title), norm(cand_title)
-            ).ratio(),
-        )
         if cand_langs == wanted:
             score += 4 if title_sim >= 0.45 else -6
         elif cand_langs & wanted:
